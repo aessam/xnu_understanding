@@ -332,3 +332,902 @@ communicates with them through MIG-generated IPC, not function calls.
 in-kernel IOKit API.  This is why `IKM_TYPE_KDATA_OOL` (the legacy
 linear kmsg layout) still exists: it serves DriverKit replies with
 a fixed 0x17c0-byte buffer.
+
+
+---
+
+## The 8 Cs of XNU
+
+Eight levels of abstraction, from the system boundary down to individual
+data structures.  Inspired by the C4 model, extended for a hybrid kernel
+with two personalities, a capability-based IPC system, and security
+constraints at every layer.
+
+| Level | Name | Question it answers |
+|-------|------|---------------------|
+| C1 | **Context** | What talks to XNU and what does XNU talk to? |
+| C2 | **Containers** | What are the top-level subsystems? |
+| C3 | **Components** | What is inside each subsystem? |
+| C4 | **Conduits** | How do subsystems communicate? |
+| C5 | **Concurrency** | How is parallel execution managed? |
+| C6 | **Capabilities** | How are security boundaries enforced? |
+| C7 | **Cycles** | What are the major runtime lifecycles? |
+| C8 | **Code** | What do the key data structures look like? |
+
+---
+
+### C1 -- Context
+
+Where XNU sits in the Apple software stack.
+
+```mermaid
+graph TB
+    subgraph Userspace
+        A[Applications<br/>UIKit / AppKit / SwiftUI]
+        F[Frameworks<br/>Foundation, CoreGraphics,<br/>IOKit.framework]
+        D[Daemons<br/>launchd, configd,<br/>RunningBoard]
+        DK[DriverKit Drivers<br/>USBDriverKit,<br/>NetworkingDriverKit]
+    end
+
+    subgraph XNU Kernel
+        BSD[BSD Layer<br/>POSIX syscalls, VFS,<br/>networking, signals]
+        MACH[Mach Layer<br/>tasks, threads, IPC,<br/>VM, scheduler]
+        IOK[IOKit<br/>in-kernel drivers,<br/>power management]
+    end
+
+    subgraph Hardware
+        CPU[CPU Cores<br/>arm64 / x86_64]
+        DEV[Devices<br/>storage, GPU,<br/>USB, NVMe]
+        SEP[Secure Enclave<br/>keys, biometrics]
+    end
+
+    A -->|POSIX syscalls| BSD
+    A -->|Mach traps| MACH
+    F -->|libsyscall| BSD
+    F -->|MIG RPC| MACH
+    D -->|syscalls + Mach IPC| BSD
+    DK -->|MIG IPC| IOK
+
+    BSD --> MACH
+    IOK --> MACH
+    MACH --> CPU
+    IOK --> DEV
+    MACH -->|SEPOS mailbox| SEP
+```
+
+---
+
+### C2 -- Containers
+
+The top-level directory structure maps directly to subsystem boundaries.
+Each box is a separate build unit with its own `conf/files`.
+
+```mermaid
+graph LR
+    subgraph "Hardware Abstraction"
+        PE[pexpert/<br/>Platform Expert<br/>──────────────<br/>DeviceTree, UART,<br/>interrupt controller,<br/>boot-args parsing]
+    end
+
+    subgraph "Mach Core - osfmk/"
+        KERN[kern/<br/>──────────────<br/>tasks, threads,<br/>zones, scheduler,<br/>startup, turnstiles,<br/>locks, SMR, waitq]
+        VM[vm/<br/>──────────────<br/>vm_map, vm_object,<br/>vm_page, pagers,<br/>pageout, compressor]
+        IPC[ipc/<br/>──────────────<br/>ports, spaces,<br/>entries, kmsg,<br/>kobjects, vouchers]
+        ARM[arm64/ or x86_64/<br/>──────────────<br/>trap handlers,<br/>pmap, PCB,<br/>context switch]
+    end
+
+    subgraph "BSD Layer - bsd/"
+        BKERN[kern/<br/>──────────────<br/>proc, fork, exec,<br/>exit, signals,<br/>sysctl, memorystatus]
+        VFS[vfs/<br/>──────────────<br/>vnodes, mount,<br/>namecache, UBC,<br/>pathname lookup]
+        NET[net/ + netinet/<br/>──────────────<br/>sockets, TCP/IP,<br/>ifnet, routing,<br/>packet filter]
+        SEC[security/<br/>──────────────<br/>MAC framework,<br/>policy modules,<br/>AMFI hooks]
+    end
+
+    subgraph "Driver Layer"
+        IOKIT[iokit/<br/>──────────────<br/>IOService, IOWorkLoop,<br/>IOMemoryDescriptor,<br/>power management]
+        LIBK[libkern/<br/>──────────────<br/>OSObject, OSCollection,<br/>crypto, compression,<br/>C++ runtime support]
+    end
+
+    PE --> KERN
+    KERN --> VM
+    KERN --> IPC
+    ARM --> KERN
+    BKERN --> KERN
+    BKERN --> VM
+    BKERN --> IPC
+    VFS --> VM
+    IOKIT --> LIBK
+    SEC --> BKERN
+```
+
+---
+
+### C3 -- Components: Mach Internals
+
+What lives inside `osfmk/` and how it decomposes.
+
+```mermaid
+graph TB
+    subgraph "osfmk/kern -- Core Abstractions"
+        TASK[task.c<br/>resource container]
+        THR[thread.c<br/>execution unit]
+        SCHED[sched_clutch.c<br/>3-level scheduler]
+        ZALLOC[zalloc.c<br/>zone allocator]
+        KALLOC[kalloc.c<br/>general-purpose<br/>typed allocator]
+        LOCK[locks.c<br/>mutex, rw, spin]
+        TURN[turnstile.c<br/>priority inheritance]
+        SMR_M[smr.c<br/>safe memory reclaim]
+        STARTUP[startup.c<br/>boot orchestration]
+        WAITQ[waitq.c<br/>event wait channels]
+    end
+
+    subgraph "osfmk/vm -- Virtual Memory"
+        VMAP[vm_map.c<br/>address space entries]
+        VOBJ[vm_object.c<br/>backing store + shadows]
+        VPAG[vm_page.c<br/>physical page tracking]
+        VFLT[vm_fault.c<br/>fault resolution]
+        VOUT[vm_pageout.c<br/>page eviction]
+        COMP[vm_compressor.c<br/>in-memory compression]
+        PMAP[pmap.c<br/>HW page tables]
+    end
+
+    subgraph "osfmk/ipc -- Mach IPC"
+        PORT[ipc_port.c<br/>capability endpoint]
+        SPACE[ipc_space.c<br/>per-task name table]
+        ENTRY[ipc_entry.c<br/>name-to-port binding]
+        KMSG[ipc_kmsg.c<br/>message lifecycle]
+        KOBJ[ipc_kobject.c<br/>MIG dispatch]
+        MQ[mach_msg.c<br/>send / receive path]
+    end
+
+    TASK --> THR
+    THR --> SCHED
+    THR --> TURN
+    TASK --> VMAP
+    VMAP --> VOBJ
+    VOBJ --> VPAG
+    VFLT --> VOBJ
+    VFLT --> PMAP
+    VOUT --> COMP
+    TASK --> SPACE
+    SPACE --> ENTRY
+    ENTRY --> PORT
+    MQ --> KMSG
+    KMSG --> KOBJ
+    ZALLOC --> KALLOC
+    LOCK --> TURN
+    SMR_M --> ZALLOC
+```
+
+---
+
+### C3 -- Components: BSD Internals
+
+What lives inside `bsd/` and how it decomposes.
+
+```mermaid
+graph TB
+    subgraph "bsd/kern -- Process Management"
+        INIT[bsd_init.c<br/>BSD bootstrap]
+        PROC[kern_fork.c<br/>process creation]
+        EXEC[kern_exec.c<br/>image activation]
+        EXIT[kern_exit.c<br/>teardown and wait]
+        SIG[kern_sig.c<br/>POSIX signals]
+        SCTL[kern_sysctl.c<br/>sysctl interface]
+        MSTAT[kern_memorystatus.c<br/>jetsam / memory pressure]
+        PROT[kern_prot.c<br/>credentials and privileges]
+    end
+
+    subgraph "bsd/vfs -- Virtual Filesystem"
+        VN[vfs_vnops.c<br/>vnode operations]
+        LK[vfs_lookup.c<br/>pathname resolution]
+        NC[vfs_cache.c<br/>name cache]
+        MNT[vfs_syscalls.c<br/>mount / unmount]
+        UBC_F[ubc_subr.c<br/>unified buffer cache]
+    end
+
+    subgraph "bsd/net -- Networking"
+        SOCK[uipc_socket.c<br/>socket layer]
+        IF[if.c<br/>interface layer]
+        TCP[tcp_output.c<br/>TCP implementation]
+        PF_M[pf.c<br/>packet filter]
+        SKY[skywalk/<br/>channel, nexus,<br/>flowswitch]
+    end
+
+    subgraph "bsd/vm -- BSD VM Bridge"
+        VP[vnode_pager.c<br/>file to VM object]
+        DP[dp_backing_file.c<br/>swap file management]
+    end
+
+    INIT --> PROC
+    PROC --> EXEC
+    EXIT --> PROC
+    SIG --> PROC
+    MSTAT --> EXIT
+    VN --> LK
+    LK --> NC
+    UBC_F --> VP
+```
+
+---
+
+### C4 -- Conduits: Syscall Dispatch
+
+How userspace requests reach kernel code through two separate paths.
+
+```mermaid
+flowchart TB
+    USR[Userspace Process] -->|"SVC #0x80 (arm64)"| EXC[Exception Vector<br/>sleh.c: handle_svc]
+
+    EXC -->|"syscall number >= 0"| UNIX[unix_syscall<br/>systemcalls.c]
+    EXC -->|"syscall number < 0<br/>negated Mach trap number"| MACH_T[mach_syscall<br/>systemcalls.c]
+    EXC -->|"0x80000000 bit set"| MDEP[machdep_syscall<br/>platform-specific]
+
+    UNIX --> SYSENT["sysent[] table<br/>generated from<br/>syscalls.master"]
+    SYSENT --> HANDLER["sy_call()<br/>e.g. read, write,<br/>open, fork, ioctl"]
+
+    MACH_T --> MTABLE["mach_trap_table[]<br/>mach_traps.h"]
+    MTABLE --> MHANDLER["e.g. mach_msg_trap,<br/>task_for_pid,<br/>thread_switch"]
+
+    MHANDLER -->|"mach_msg_trap<br/>sends a Mach message"| MIG_FLOW[ipc_kmsg_send<br/>then ipc_kobject_server<br/>then MIG server stub]
+
+    style USR fill:#e1f5fe
+    style EXC fill:#fff3e0
+    style UNIX fill:#e8f5e9
+    style MACH_T fill:#fce4ec
+```
+
+---
+
+### C4 -- Conduits: MIG IPC Message Flow
+
+How a Mach IPC message travels from sender to receiver, and how MIG
+dispatches it to the correct kernel handler.
+
+```mermaid
+sequenceDiagram
+    participant U as User Process
+    participant LIB as libsyscall<br/>MIG user stub
+    participant TRAP as mach_msg_trap
+    participant SEND as ipc_kmsg_send
+    participant PORT as ipc_port<br/>(destination)
+    participant KOBJ as ipc_kobject_server
+    participant MIG as MIG server stub
+    participant IMPL as Kernel impl
+
+    U->>LIB: mach_port_allocate()
+    LIB->>LIB: marshal args into<br/>mach_msg header + body
+    LIB->>TRAP: mach_msg_trap(send|recv)
+    TRAP->>SEND: ipc_kmsg_send()
+    SEND->>SEND: copyin msg + descriptors<br/>(separate kdata/udata)
+    SEND->>PORT: enqueue kmsg on port
+    Note over PORT: Port has ip_kotype<br/>identifying kernel object
+    PORT->>KOBJ: ipc_kobject_server()
+    KOBJ->>KOBJ: lookup MIG subsystem<br/>by msgh_id range
+    KOBJ->>MIG: dispatch to routine[id - base]
+    MIG->>MIG: unmarshal args from kmsg
+    MIG->>IMPL: call real implementation
+    IMPL-->>MIG: return result
+    MIG-->>KOBJ: marshal reply kmsg
+    KOBJ-->>TRAP: ipc_kmsg_put (copyout)
+    TRAP-->>U: mach_msg returns
+```
+
+---
+
+### C5 -- Concurrency: Clutch Scheduler Architecture
+
+The three-level clutch scheduler with the Edge extension for
+heterogeneous (P/E core) clusters.
+
+```mermaid
+graph TB
+    subgraph "Per-Cluster Root Hierarchy"
+        direction TB
+        RB_FP["Root Bucket: FIXPRI<br/>realtime / AboveUI<br/>selected by native<br/>priority comparison"]
+        RB_FG["Root Bucket: FG<br/>WCEL = 0 us<br/>Warp = 8 ms"]
+        RB_IN["Root Bucket: IN<br/>WCEL = 37.5 ms<br/>Warp = 4 ms"]
+        RB_DF["Root Bucket: DF<br/>WCEL = 75 ms<br/>Warp = 2 ms"]
+        RB_UT["Root Bucket: UT<br/>WCEL = 150 ms<br/>Warp = 1 ms"]
+        RB_BG["Root Bucket: BG<br/>WCEL = 250 ms<br/>Warp = 0 ms"]
+
+        EDF{{"EDF priority queue<br/>ordered by deadline =<br/>first_runnable + WCEL"}}
+
+        RB_FP --> EDF
+        RB_FG --> EDF
+        RB_IN --> EDF
+        RB_DF --> EDF
+        RB_UT --> EDF
+        RB_BG --> EDF
+    end
+
+    EDF -->|selects| WINNER_RB[Winning Root Bucket]
+
+    WINNER_RB --> CB_RQ{{"Clutch Bucket Runqueue<br/>ordered by priority =<br/>max thread_pri +<br/>interactivity_score"}}
+
+    subgraph "Clutch Buckets per thread group"
+        CB1["Safari TG<br/>interactive=high<br/>3 runnable threads"]
+        CB2["Photos Sync TG<br/>interactive=low<br/>5 runnable threads"]
+        CB3["Mail TG<br/>interactive=med<br/>1 runnable thread"]
+    end
+
+    CB1 --> CB_RQ
+    CB2 --> CB_RQ
+    CB3 --> CB_RQ
+
+    CB_RQ -->|selects| WINNER_CB[Winning Clutch Bucket]
+
+    WINNER_CB --> TH_RQ{{"Thread Runqueue<br/>Mach priority decay:<br/>sched_pri = f(base_pri,<br/>cpu_usage, load)"}}
+
+    subgraph "Threads"
+        T1["Thread A<br/>sched_pri=47"]
+        T2["Thread B<br/>sched_pri=44"]
+        T3["Thread C<br/>sched_pri=41"]
+    end
+
+    T1 --> TH_RQ
+    T2 --> TH_RQ
+    T3 --> TH_RQ
+
+    TH_RQ -->|selects| RUN["Thread A runs<br/>on this CPU"]
+```
+
+---
+
+### C5 -- Concurrency: Locking Primitives and Hierarchy
+
+The synchronization mechanisms from lightest to heaviest.
+
+```mermaid
+graph TB
+    subgraph "Lock-Free"
+        ATOMIC["os_atomic_*<br/>single-word CAS,<br/>load-acquire,<br/>store-release"]
+        SMR_L["SMR sections<br/>read-side: smr_enter/leave<br/>write-side: smr_call<br/>Used by: IPC entry<br/>lookup, ucred access"]
+    end
+
+    subgraph "Spinning"
+        HW["hw_lock_lock<br/>lowest-level spin,<br/>disables preemption"]
+        SIMPLE["lck_spin_t<br/>thin wrapper on hw_lock<br/>with lock group stats"]
+    end
+
+    subgraph "Blocking"
+        MTX["lck_mtx_t<br/>adaptive mutex:<br/>spins if owner is<br/>running, else blocks.<br/>Supports turnstile PI"]
+        RW["lck_rw_t<br/>reader-writer lock:<br/>multiple readers OR<br/>one writer.<br/>Writer gets PI via<br/>turnstile"]
+    end
+
+    subgraph "Priority Inheritance"
+        TURN_L["turnstile<br/>tracks resource owner,<br/>boosts owner to max<br/>waiter priority.<br/>Used by: mutexes,<br/>rw-locks, IPC ports,<br/>kernel semaphores"]
+    end
+
+    subgraph "Condition Signaling"
+        WAITQ_L["waitq<br/>event-based sleep<br/>with wakeup_one /<br/>wakeup_all"]
+    end
+
+    ATOMIC --> SMR_L
+    HW --> SIMPLE
+    SIMPLE --> MTX
+    MTX --> TURN_L
+    RW --> TURN_L
+    TURN_L --> WAITQ_L
+```
+
+---
+
+### C6 -- Capabilities: Port-Based Security Model
+
+How Mach ports function as capabilities and how the kernel enforces
+access control on kernel objects.
+
+```mermaid
+graph TB
+    subgraph "Task A IPC Space"
+        NAME1["name 0x103<br/>type: SEND<br/>urefs: 2"]
+        NAME2["name 0x207<br/>type: SEND_ONCE"]
+        NAME3["name 0x30b<br/>type: RECV<br/>pinned: yes"]
+    end
+
+    subgraph "Kernel Port Objects"
+        PORT_A["ipc_port - task B control<br/>ip_receiver: task B space<br/>ip_kotype: IKOT_TASK_CONTROL<br/>ip_kobject: task B ptr<br/>ip_srights: 3<br/>ip_messages: queue"]
+        PORT_B["ipc_port - task A self<br/>ip_receiver: task A space<br/>ip_kotype: IKOT_TASK_CONTROL<br/>ip_kobject: task A ptr<br/>ip_pinned: true"]
+    end
+
+    subgraph "Security Checks"
+        POL["ipc_policy_array<br/>per port-type rules:<br/>can move? can copy?<br/>reply semantics?<br/>immovable recv?"]
+        SPACE_POL["is_policy dPAC-signed<br/>platform_binary?<br/>hardened_runtime?<br/>simulated?"]
+    end
+
+    NAME1 -->|ie_object| PORT_A
+    NAME3 -->|ie_object| PORT_B
+    PORT_A -->|kobject| TASK_B["task_t - task B"]
+    PORT_B -->|kobject| TASK_A["task_t - task A"]
+
+    NAME1 -.->|checked against| POL
+    NAME1 -.->|checked against| SPACE_POL
+```
+
+---
+
+### C6 -- Capabilities: Defense in Depth
+
+The security boundaries that a syscall or IPC message passes through.
+
+```mermaid
+flowchart LR
+    REQ["Incoming Request<br/>syscall or Mach msg"]
+
+    REQ --> SANDBOX["Sandbox<br/>MAC policy<br/>profile-based<br/>allow/deny"]
+
+    SANDBOX -->|allowed| AMFI["AMFI<br/>MAC policy<br/>code signing,<br/>entitlements"]
+
+    AMFI -->|allowed| CRED["Credential Check<br/>kauth / ucred<br/>UID/GID, groups,<br/>POSIX perms"]
+
+    CRED -->|allowed| KOBJECT["Kernel Object<br/>Access Check<br/>port type policy,<br/>pinned entries"]
+
+    KOBJECT -->|allowed| RO["Data Integrity<br/>proc_ro RO zone,<br/>PAC on ptrs,<br/>zone_require"]
+
+    RO -->|validated| EXEC["Execute<br/>Operation"]
+
+    SANDBOX -->|denied| DENY["EPERM /<br/>KERN_DENIED"]
+    AMFI -->|denied| DENY
+    CRED -->|denied| DENY
+    KOBJECT -->|denied| DENY
+
+    style DENY fill:#ffcdd2
+    style EXEC fill:#c8e6c9
+```
+
+---
+
+### C7 -- Cycles: Boot Sequence
+
+From power-on to the first userspace process (launchd).
+
+```mermaid
+flowchart TB
+    subgraph "Firmware"
+        BOOT["iBoot / EFI<br/>loads kernel<br/>+ DeviceTree"]
+    end
+
+    subgraph "Early Machine Init"
+        ENTRY["arm_init / i386_init<br/>page tables,<br/>exception vectors,<br/>bootstrap CPU data"]
+        PE_INIT["PE_init_platform<br/>parse DeviceTree,<br/>configure UART,<br/>read boot-args"]
+    end
+
+    subgraph "STARTUP subsystems in order"
+        S1["TUNABLES<br/>parse boot-args<br/>into globals"]
+        S3["LOCKS<br/>LCK_GRP, LCK_MTX,<br/>LCK_SPIN init"]
+        S4["KPRINTF<br/>console output"]
+        S5["PMAP_STEAL<br/>carve out memory<br/>before allocator"]
+        S6["KMEM<br/>kmem_alloc ready"]
+        S7["ZALLOC<br/>zone + kalloc init"]
+        S8["PERCPU<br/>per-CPU data"]
+        S9["MACH_IPC<br/>port/space/entry<br/>zones + tables"]
+        S10["SYSCTL<br/>register tree"]
+        S11["EARLY_BOOT<br/>interrupts ON,<br/>preemption ON"]
+    end
+
+    subgraph "BSD Bootstrap"
+        BSD_INIT["bsd_init<br/>create proc0,<br/>set_bsdtask_info,<br/>mount rootfs,<br/>init VFS/network"]
+        LOAD_INIT["load_init_program<br/>exec /sbin/launchd<br/>as PID 1"]
+    end
+
+    subgraph "Lockdown"
+        LD["STARTUP_SUB_LOCKDOWN<br/>unmap __startup_func,<br/>__startup_data.<br/>SECURITY_READ_ONLY_LATE<br/>becomes read-only"]
+    end
+
+    BOOT --> ENTRY --> PE_INIT
+    PE_INIT --> S1 --> S3 --> S4 --> S5 --> S6 --> S7 --> S8 --> S9 --> S10 --> S11
+    S11 --> BSD_INIT --> LOAD_INIT
+    LOAD_INIT --> LD
+
+    style LD fill:#ffecb3
+```
+
+---
+
+### C7 -- Cycles: Process Lifecycle
+
+Fork, exec, exit -- and how the Mach/BSD duality plays out in each.
+
+```mermaid
+stateDiagram-v2
+    [*] --> fork1: fork() / posix_spawn()
+
+    fork1 --> cloneproc: fork1() calls cloneproc()
+
+    state cloneproc {
+        direction LR
+        ct: task_create_internal<br/>COW vm_map_fork
+        cp: forkproc<br/>alloc proc + proc_ro<br/>copy credentials
+        lk: set_bsdtask_info<br/>link task and proc<br/>via proc_ro
+        th: thread_create<br/>first thread
+
+        ct --> cp
+        cp --> lk
+        lk --> th
+    }
+
+    cloneproc --> running: thread_resume()
+    running --> exec: posix_spawn / execve()
+
+    state exec {
+        direction LR
+        ac: exec_activate_image<br/>parse Mach-O
+        nm: create new vm_map<br/>map TEXT, DATA,<br/>dyld, stack
+        sm: task_swap map<br/>old map for new
+        rc: update proc_ro<br/>csflags, platform
+
+        ac --> nm
+        nm --> sm
+        sm --> rc
+    }
+
+    exec --> userspace: return to userspace<br/>at dyld entry point
+
+    userspace --> exit_path: exit() or killed
+
+    state exit_path {
+        direction LR
+        be: proc_exit<br/>close FDs, signals,<br/>reparent children
+        me: task_terminate_internal<br/>destroy IPC space,<br/>terminate threads,<br/>deallocate vm_map
+        rp: reap_child_locked<br/>free proc + proc_ro
+
+        be --> me
+        me --> rp
+    }
+
+    exit_path --> [*]: parent wait() collects
+```
+
+---
+
+### C7 -- Cycles: Memory Pressure Response
+
+How the system responds when physical memory is scarce.
+
+```mermaid
+flowchart TB
+    subgraph "Detection"
+        GRAB["vm_page_grab<br/>free_count < free_reserved<br/>faulting threads BLOCK"]
+        WAKE["free_count < free_min<br/>wake vm_pageout_scan"]
+        JETSAM_W["memorystatus thresholds<br/>wake memorystatus_thread"]
+    end
+
+    subgraph "vm_pageout_scan - Mach VM"
+        direction TB
+        INIT_T["Phase 1: init targets<br/>calculate anon/speculative<br/>reclaim thresholds"]
+        SPEC["reclaim speculative<br/>pages - clean, unmapped"]
+        CLEAN["evict clean pages<br/>file-backed, unmodified"]
+        COMPRESS["compress dirty anon pages<br/>via vm_compressor_pager"]
+        EXTERNAL["page out file-backed<br/>dirty pages to vnode_pager"]
+
+        INIT_T --> SPEC --> CLEAN --> COMPRESS --> EXTERNAL
+    end
+
+    subgraph "memorystatus_thread - BSD"
+        direction TB
+        HEALTH["memorystatus_health_check<br/>check: free pages, vnodes,<br/>compressor space, zone VA"]
+        DECIDE["memorystatus_pick_action"]
+        WARN["send memory pressure<br/>notification to apps"]
+        FREEZE["freeze background app<br/>compress + swap to disk"]
+        SOFT["kill procs over<br/>soft memory limit"]
+        JETSAM_K["jetsam: kill lowest<br/>priority proc in<br/>ascending band order"]
+
+        HEALTH --> DECIDE
+        DECIDE -->|healthy enough| WARN
+        DECIDE -->|somewhat low| SOFT
+        DECIDE -->|critical| JETSAM_K
+        DECIDE -->|idle app| FREEZE
+    end
+
+    GRAB --> WAKE
+    WAKE --> INIT_T
+    JETSAM_W --> HEALTH
+
+    JETSAM_K -->|frees task VM| GRAB
+    COMPRESS -->|compressor full| JETSAM_W
+
+    style JETSAM_K fill:#ffcdd2
+    style FREEZE fill:#e1f5fe
+```
+
+---
+
+### C7 -- Cycles: Page Fault Resolution
+
+How `vm_fault_internal` resolves a page fault, walking the shadow chain.
+
+```mermaid
+flowchart TB
+    FAULT["vm_fault(map, vaddr, fault_type)"]
+    FAULT --> LOOKUP["vm_map_lookup_and_lock_object<br/>find vm_map_entry for vaddr,<br/>get object, offset, protection"]
+
+    LOOKUP --> CHECK_PAGE{"page resident<br/>in object?"}
+
+    CHECK_PAGE -->|yes, clean| ENTER["vm_fault_enter<br/>pmap_enter: install<br/>PTE in hardware<br/>page table"]
+
+    CHECK_PAGE -->|"yes, but COW<br/>write fault"| COW["copy-on-write<br/>vm_page_copy: alloc new page,<br/>copy contents,<br/>insert into top object"]
+    COW --> ENTER
+
+    CHECK_PAGE -->|no| SHADOW{"object has<br/>shadow?"}
+
+    SHADOW -->|yes| WALK["cur_object = shadow<br/>cur_offset += shadow_offset<br/>walk up shadow chain"]
+    WALK --> CHECK_PAGE
+
+    SHADOW -->|no| PAGER{"object has<br/>pager?"}
+
+    PAGER -->|yes, vnode_pager| FILE_IN["memory_object_data_request<br/>read page from file<br/>via VFS / UBC"]
+    FILE_IN --> ENTER
+
+    PAGER -->|yes, compressor| DECOMP["vm_compressor_pager_get<br/>decompress page<br/>from compressor store"]
+    DECOMP --> ENTER
+
+    PAGER -->|"no pager<br/>anonymous"| ZERO["vm_page_zero_fill<br/>allocate + zero a page<br/>demand zero / ZFOD"]
+    ZERO --> ENTER
+
+    ENTER --> DONE["return KERN_SUCCESS<br/>thread resumes"]
+
+    style FAULT fill:#e1f5fe
+    style DONE fill:#c8e6c9
+```
+
+---
+
+### C8 -- Code: Task / Proc / Thread Relationship
+
+The core data structures that bridge Mach and BSD identity.
+
+```mermaid
+classDiagram
+    class task {
+        vm_map_t map
+        ipc_space_t itk_space
+        proc_ro* bsd_info_ro
+        queue_head_t threads
+        coalition_t[] coalitions
+        ledger_t ledger
+        uint32_t t_flags
+    }
+
+    class proc {
+        pid_t p_pid
+        proc* p_pptr -- parent
+        filedesc* p_fd
+        sigacts* p_sigacts
+        lck_mtx_t p_mlock
+        uint16_t p_stat
+        list_t p_children
+    }
+
+    class proc_ro {
+        proc* pr_proc
+        task* pr_task
+        uint64_t p_uniqueid
+        uint32_t p_csflags
+        ucred* p_ucred -- SMR
+        syscall_filter_mask
+        security_token_t sec_token
+        audit_token_t audit_token
+        uint32_t t_flags_ro
+    }
+    note for proc_ro "ZC_READONLY zone"
+
+    class thread {
+        task_t task
+        uint16_t sched_pri
+        uint16_t base_pri
+        sched_mode_t sched_mode
+        wait_event_t wait_event
+        turnstile* turnstile
+        uthread* uthread
+        thread_group_t thread_group
+    }
+
+    class uthread {
+        proc_t uu_proc
+        int uu_rval[2]
+        sigset_t uu_sigmask
+        vfs_context_t uu_context
+    }
+
+    task "1" --> "*" thread : threads list
+    task "1" --> "1" proc_ro : bsd_info_ro
+    proc "1" --> "1" proc_ro : via proc_ro_get
+    proc_ro "1" --> "1" task : pr_task
+    proc_ro "1" --> "1" proc : pr_proc
+    thread "1" --> "1" uthread : BSD personality
+    uthread --> proc : uu_proc
+```
+
+---
+
+### C8 -- Code: VM Object Shadow Chain
+
+How copy-on-write is implemented through shadow objects.
+
+```mermaid
+classDiagram
+    class vm_map {
+        pmap_t pmap
+        vm_map_entry hdr_entries
+        int nentries
+        lck_rw_t lock
+    }
+
+    class vm_map_entry {
+        vm_map_offset_t start
+        vm_map_offset_t end
+        vm_object_t object
+        vm_object_offset_t offset
+        vm_prot_t protection
+        vm_prot_t max_protection
+        vm_inherit_t inheritance
+        boolean_t needs_copy
+    }
+
+    class vm_object {
+        vm_page_queue resident_pages
+        vm_object_t shadow
+        vm_object_offset_t vo_shadow_offset
+        memory_object_t pager
+        uint32_t ref_count
+        uint32_t resident_page_count
+        vm_object_t copy
+        boolean_t internal
+    }
+    note for vm_object "zone: vm_object_zone"
+
+    class vm_page {
+        vm_object_t vmp_object
+        vm_object_offset_t vmp_offset
+        ppnum_t vmp_phys_page
+        unsigned vmp_busy : 1
+        unsigned vmp_dirty : 1
+        unsigned vmp_laundry : 1
+    }
+    note for vm_page "zone: vm_page_zone"
+
+    class pmap {
+        tt_entry_t* tte
+        uint32_t ref_count
+    }
+    note for pmap "HW page tables"
+
+    vm_map "1" --> "*" vm_map_entry
+    vm_map_entry --> vm_object : object + offset
+    vm_object --> vm_object : shadow chain - COW
+    vm_object "1" --> "*" vm_page : resident pages
+    vm_map --> pmap : hardware mapping
+    vm_page ..> pmap : pmap_enter installs PTE
+```
+
+---
+
+### C8 -- Code: IPC Space, Entry, and Port
+
+How names in userspace map to kernel port objects.
+
+```mermaid
+classDiagram
+    class ipc_space {
+        is_table_t is_table
+        ipc_entry_num_t is_table_size
+        lck_mtx_t is_lock
+        task_t is_task
+        ipc_space_policy_t is_policy
+    }
+    note for ipc_space "per-task namespace"
+
+    class ipc_entry {
+        mach_port_name_t ie_name
+        mach_port_type_t ie_bits
+        ipc_object_t ie_object
+        uint32_t ie_index
+        uint32_t ie_dist
+    }
+    note for ipc_entry "bits encode: type, gen,\nurefs, pinned flag"
+
+    class ipc_port {
+        ipc_mqueue ip_messages
+        ipc_space_t ip_receiver
+        natural_t ip_srights
+        natural_t ip_sorights
+        ipc_kobject_type_t ip_kotype
+        ipc_kobject_t ip_kobject
+        turnstile* ip_turnstile
+        boolean_t ip_pinned
+        boolean_t ip_immovable_receive
+    }
+    note for ipc_port "zone: ipc_port_zone"
+
+    class ipc_kmsg {
+        mach_msg_header_t* ikm_header
+        ipc_kmsg_vector_t ikm_kdata
+        ipc_kmsg_vector_t ikm_udata
+        ipc_port_t ikm_voucher_port
+        mach_msg_type_name_t ikm_type
+    }
+    note for ipc_kmsg "four layout variants"
+
+    class kernel_object["kernel object\n(task, thread,\nsemaphore, clock)"]
+
+    ipc_space "1" --> "*" ipc_entry : is_table
+    ipc_entry --> ipc_port : ie_object
+    ipc_port --> kernel_object : ip_kobject
+    ipc_port "1" --> "*" ipc_kmsg : ip_messages queue
+    ipc_port --> ipc_space : ip_receiver
+```
+
+---
+
+### C8 -- Code: Zone Allocator Internals
+
+How zones provide type-segregated, security-hardened allocation.
+
+```mermaid
+flowchart TB
+    subgraph "Allocation Fast Path"
+        CALL["zalloc(zone)<br/>or kalloc_type(size, type)"]
+        CACHE{"per-CPU<br/>magazine<br/>non-empty?"}
+        CACHE -->|yes| POP["pop from magazine<br/>no locks, just<br/>disable preemption"]
+        CACHE -->|no| DEPOT{"zone depot<br/>full magazines<br/>available?"}
+        DEPOT -->|yes| SWAP["swap empty magazine<br/>for full one"]
+        DEPOT -->|no| EXPAND["zone_expand_locked<br/>allocate new pages,<br/>carve into elem_size<br/>chunks, add to freelist"]
+    end
+
+    POP --> RETURN["return zeroed element"]
+    SWAP --> POP
+    EXPAND --> POP
+
+    subgraph "Security Features"
+        SEG["Type Segregation<br/>each zone = 1 type<br/>proc never shares<br/>pages with ipc_port"]
+        REQ["zone_require(ptr, zone)<br/>runtime check: ptr<br/>came from expected zone"]
+        RO_Z["ZC_READONLY zone<br/>pages mapped RO,<br/>writes only via<br/>zalloc_ro_mut"]
+        TYPED["kalloc_type<br/>compiler-derived sig<br/>ptr types isolated<br/>from data-only"]
+    end
+
+    RETURN -.-> SEG
+    RETURN -.-> REQ
+
+    style RO_Z fill:#fff3e0
+    style CALL fill:#e1f5fe
+```
+
+---
+
+### C8 -- Code: VFS to VM Integration
+
+How the Unified Buffer Cache connects files to virtual memory.
+
+```mermaid
+flowchart LR
+    subgraph "VFS Layer"
+        VNODE["vnode<br/>v_type: VREG<br/>v_mount: mount ptr<br/>v_op: vnode ops"]
+        UBC["ubc_info<br/>ui_pager<br/>ui_control<br/>ui_size<br/>cs_blobs"]
+        NC["namecache<br/>fast name-to-vnode"]
+    end
+
+    subgraph "BSD VM Bridge"
+        VPAGER["vnode_pager<br/>memory_object_t<br/>bridges VFS to VM"]
+    end
+
+    subgraph "Mach VM"
+        VMOBJ["vm_object<br/>pager = vnode_pager<br/>resident_page_count<br/>shadow chain"]
+        VMPAGE["vm_page<br/>vmp_phys_page<br/>vmp_dirty<br/>vmp_busy"]
+        PMAP_L["pmap<br/>HW page tables<br/>TLB entries"]
+    end
+
+    subgraph "File Read Path"
+        READ["read() syscall"] --> VNOP["VNOP_READ"]
+        VNOP --> CLUSTER["cluster_read<br/>UBC clustering"]
+        CLUSTER --> PAGEIN["ubc_upl_map<br/>page-in via pager"]
+    end
+
+    VNODE -->|v_ubcinfo| UBC
+    UBC -->|ui_pager| VPAGER
+    VPAGER --> VMOBJ
+    VMOBJ --> VMPAGE
+    VMPAGE --> PMAP_L
+    PAGEIN --> VPAGER
+
+    style READ fill:#e1f5fe
+```
